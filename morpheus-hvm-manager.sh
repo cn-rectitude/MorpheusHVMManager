@@ -24,7 +24,7 @@ set -o pipefail
 #===============================================================================
 # CONFIGURATION VARIABLES - DO NOT MODIFY WITHOUT EXPLICIT APPROVAL
 #===============================================================================
-readonly SCRIPT_VERSION="1.0.0"
+readonly SCRIPT_VERSION="1.0.1"
 readonly SCRIPT_NAME="Morpheus HVM Manager"
 readonly LOG_DIR="/var/log/morpheus-node/morphd"
 readonly LOG_FILE="${LOG_DIR}/current"
@@ -610,14 +610,415 @@ perform_live_migration() {
 
 
 
+
+#===============================================================================
+# SMB SHARE & LOG COLLECTION FUNCTIONS  
+#===============================================================================
+
+
+
+mount_morpheus_share() {
+    local share_path="//10.0.1.15/Morpheus"
+    local mount_point="/mnt/morpheus_share"
+    local cred_file="/tmp/.morpheus_creds_$$"
+    
+    # Ensure cifs-utils is installed
+    if ! command -v mount.cifs &>/dev/null; then
+        apt-get update -qq && apt-get install -y cifs-utils 2>/dev/null
+    fi
+    
+    mkdir -p "$mount_point" 2>/dev/null
+    
+    # Check if already mounted
+    if mountpoint -q "$mount_point" 2>/dev/null; then
+        echo "$mount_point"
+        return 0
+    fi
+    
+    # Try guest access first
+    for vers in "3.0" "2.1" "2.0"; do
+        if mount -t cifs "$share_path" "$mount_point" -o "guest,vers=$vers" 2>/dev/null; then
+            echo "$mount_point"
+            return 0
+        fi
+    done
+    
+    # Guest failed - prompt for credentials
+    local smb_user smb_pass smb_domain=""
+    
+    smb_user=$(dialog --backtitle "${SCRIPT_NAME} v${SCRIPT_VERSION}" \
+                      --title "Network Share Authentication" \
+                      --inputbox "\nShare requires authentication.\n\nEnter username (domain\\\\user or user):" \
+                      12 50 3>&1 1>&2 2>&3)
+    
+    [[ $? -ne 0 || -z "$smb_user" ]] && return 1
+    
+    smb_pass=$(dialog --backtitle "${SCRIPT_NAME} v${SCRIPT_VERSION}" \
+                      --title "Network Share Authentication" \
+                      --insecure \
+                      --passwordbox "\nEnter password for: $smb_user" \
+                      10 50 3>&1 1>&2 2>&3)
+    
+    [[ $? -ne 0 ]] && return 1
+    
+    # Parse domain from username
+    if [[ "$smb_user" == *\\* ]]; then
+        smb_domain="${smb_user%%\\*}"
+        smb_user="${smb_user#*\\}"
+    elif [[ "$smb_user" == *@* ]]; then
+        smb_domain="${smb_user#*@}"
+        smb_user="${smb_user%%@*}"
+    fi
+    
+    # Create credentials file (handles special chars in password)
+    umask 077
+    cat > "$cred_file" << CREDEOF
+username=$smb_user
+password=$smb_pass
+CREDEOF
+    [[ -n "$smb_domain" ]] && echo "domain=$smb_domain" >> "$cred_file"
+    
+    # Try mount with credentials file
+    local mounted=false
+    for vers in "3.0" "2.1" "2.0"; do
+        if mount -t cifs "$share_path" "$mount_point" -o "credentials=$cred_file,vers=$vers" 2>/dev/null; then
+            mounted=true
+            break
+        fi
+    done
+    
+    # Clean up credentials file
+    rm -f "$cred_file" 2>/dev/null
+    
+    if $mounted; then
+        echo "$mount_point"
+        return 0
+    fi
+    
+    return 1
+}
+
+unmount_morpheus_share() {
+    local mount_point="/mnt/morpheus_share"
+    if mountpoint -q "$mount_point" 2>/dev/null; then
+        umount "$mount_point" 2>/dev/null
+    fi
+}
+
+copy_to_share() {
+    local source_file="$1"
+    local mount_point
+    
+    mount_point=$(mount_morpheus_share)
+    if [[ $? -ne 0 ]]; then
+        return 1
+    fi
+    
+    local hostname=$(hostname)
+    local dest_dir="${mount_point}/${hostname}"
+    
+    mkdir -p "$dest_dir" 2>/dev/null
+    
+    if cp "$source_file" "$dest_dir/" 2>/dev/null; then
+        echo "$dest_dir/$(basename "$source_file")"
+        return 0
+    fi
+    
+    return 1
+}
+
+collect_and_send_logs() {
+    local collect_script="/opt/MorphLogGrabber/collect.sh"
+    local temp_output="${TEMP_DIR}/collect_output.txt"
+    local hostname=$(hostname)
+    
+    if [[ ! -f "$collect_script" ]]; then
+        dialog --backtitle "${SCRIPT_NAME} v${SCRIPT_VERSION}" \
+               --title "❌ Script Not Found" \
+               --msgbox "\nThe HPE collect.sh script was not found at:\n$collect_script\n\nPlease ensure the MorphLogGrabber is installed." 12 60
+        return 1
+    fi
+    
+    dialog --backtitle "${SCRIPT_NAME} v${SCRIPT_VERSION}" \
+           --title "📦 Collect & Send Logs" \
+           --yesno "\nThis will run the HPE Support log collection script.\n\nThe process may take 5-10 minutes and will:\n  1. Collect system logs and diagnostics\n  2. Create a compressed archive\n  3. Copy to network share (\\\\10.0.1.15\\Morpheus)\n\nProceed?" 16 60
+    
+    [[ $? -ne 0 ]] && return
+    
+    dialog --backtitle "${SCRIPT_NAME} v${SCRIPT_VERSION}" \
+           --title "⏳ Collecting Logs" \
+           --infobox "\nRunning HPE log collection script...\n\nThis may take 5-10 minutes.\nPlease wait..." 10 50
+    
+    cd /tmp
+    (echo "2"; sleep 2; echo "") | timeout 900 "$collect_script" > "$temp_output" 2>&1
+    
+    local tar_file=$(ls -t /tmp/collect_*.tar.gz 2>/dev/null | head -1)
+    [[ -z "$tar_file" ]] && tar_file=$(ls -t /root/collect_*.tar.gz 2>/dev/null | head -1)
+    
+    if [[ -n "$tar_file" && -f "$tar_file" ]]; then
+        log_action "SUCCESS" "Log collection completed: $tar_file"
+        cp "$tar_file" "${DIAG_DIR}/" 2>/dev/null
+        
+        dialog --backtitle "${SCRIPT_NAME} v${SCRIPT_VERSION}" \
+               --title "⏳ Uploading to Share" \
+               --infobox "\nCopying logs to network share..." 6 45
+        
+        local share_dest
+        share_dest=$(copy_to_share "$tar_file")
+        
+        if [[ $? -eq 0 ]]; then
+            unmount_morpheus_share
+            dialog --backtitle "${SCRIPT_NAME} v${SCRIPT_VERSION}" \
+                   --title "✅ Log Collection Complete" \
+                   --msgbox "\nLog collection completed successfully!\n\nFile: $(basename "$tar_file")\n\nSaved to:\n  • ${DIAG_DIR}/\n  • \\\\10.0.1.15\\Morpheus\\${hostname}/" 14 60
+        else
+            dialog --backtitle "${SCRIPT_NAME} v${SCRIPT_VERSION}" \
+                   --title "⚠️  Partial Success" \
+                   --msgbox "\nLog collection completed!\n\nFile: $(basename "$tar_file")\n\nSaved locally to: ${DIAG_DIR}/\n\n⚠️  Could not copy to network share." 12 55
+        fi
+    else
+        dialog --backtitle "${SCRIPT_NAME} v${SCRIPT_VERSION}" \
+               --title "❌ Collection Failed" \
+               --msgbox "\nLog collection script did not produce output.\n\nRun manually: sudo $collect_script" 10 55
+    fi
+}
+
+#===============================================================================
+# ENHANCED VM OPERATIONS FUNCTIONS
+#===============================================================================
+
+show_vm_details() {
+    local vm_name="$1"
+    local temp_file="${TEMP_DIR}/vm_details.txt"
+    
+    {
+        echo "═══════════════════════════════════════════════════════════════════════════════"
+        echo "                    VM DETAILS: $vm_name"
+        echo "═══════════════════════════════════════════════════════════════════════════════"
+        echo ""
+        
+        local state=$(virsh domstate "$vm_name" 2>/dev/null)
+        local state_icon=$(get_status_icon "$state")
+        echo "📋 BASIC INFORMATION"
+        echo "───────────────────────────────────────────────────────────────────────────────"
+        echo "  Name:        $vm_name"
+        echo "  State:       $state_icon $state"
+        echo "  UUID:        $(virsh domuuid "$vm_name" 2>/dev/null)"
+        echo "  Autostart:   $(virsh dominfo "$vm_name" 2>/dev/null | grep "Autostart" | awk '{print $2}')"
+        echo ""
+        
+        echo "🔲 CPU CONFIGURATION"
+        echo "───────────────────────────────────────────────────────────────────────────────"
+        echo "  Current vCPUs:  $(virsh vcpucount "$vm_name" --current 2>/dev/null || echo "N/A")"
+        echo "  Maximum vCPUs:  $(virsh vcpucount "$vm_name" --maximum 2>/dev/null || echo "N/A")"
+        echo ""
+        
+        echo "🧠 MEMORY"
+        echo "───────────────────────────────────────────────────────────────────────────────"
+        local mem=$(virsh dominfo "$vm_name" 2>/dev/null | grep "Used memory" | awk '{print $3}')
+        echo "  Used Memory:  $(numfmt --to=iec-i --suffix=B $((mem * 1024)) 2>/dev/null || echo "$mem KiB")"
+        echo ""
+        
+        echo "💾 DISKS"
+        echo "───────────────────────────────────────────────────────────────────────────────"
+        virsh domblklist "$vm_name" 2>/dev/null | tail -n +3 | grep -v "^$" | sed 's/^/  /'
+        echo ""
+        
+        echo "🌐 NETWORKS"
+        echo "───────────────────────────────────────────────────────────────────────────────"
+        virsh domiflist "$vm_name" 2>/dev/null | tail -n +3 | grep -v "^$" | sed 's/^/  /'
+        echo ""
+        
+        echo "📸 SNAPSHOTS"
+        echo "───────────────────────────────────────────────────────────────────────────────"
+        local snap_count=$(virsh snapshot-list "$vm_name" --name 2>/dev/null | grep -v "^$" | wc -l)
+        echo "  Total: $snap_count"
+        [[ $snap_count -gt 0 ]] && virsh snapshot-list "$vm_name" 2>/dev/null | sed 's/^/  /'
+        echo ""
+        
+        echo "═══════════════════════════════════════════════════════════════════════════════"
+    } > "$temp_file"
+    
+    dialog --backtitle "${SCRIPT_NAME} v${SCRIPT_VERSION}" \
+           --title "🔍 VM Details: $vm_name" \
+           --textbox "$temp_file" $DIALOG_HEIGHT $DIALOG_WIDTH
+}
+
+vm_power_operation() {
+    local vm_name="$1"
+    local operation="$2"
+    local operation_name="$3"
+    local confirm_msg="$4"
+    
+    dialog --backtitle "${SCRIPT_NAME} v${SCRIPT_VERSION}" \
+           --title "⚠️  Confirm $operation_name" \
+           --yesno "\n$confirm_msg\n\nVM: $vm_name\n\nProceed?" 12 55
+    
+    [[ $? -ne 0 ]] && return 1
+    
+    local result
+    result=$(virsh $operation "$vm_name" 2>&1)
+    local exit_code=$?
+    
+    if [[ $exit_code -eq 0 ]]; then
+        log_action "SUCCESS" "VM $vm_name: $operation_name completed"
+        dialog --backtitle "${SCRIPT_NAME} v${SCRIPT_VERSION}" \
+               --title "✅ $operation_name Complete" \
+               --msgbox "\n$operation_name completed!\n\nVM: $vm_name" 10 50
+    else
+        log_action "ERROR" "VM $vm_name: $operation_name failed"
+        dialog --backtitle "${SCRIPT_NAME} v${SCRIPT_VERSION}" \
+               --title "❌ $operation_name Failed" \
+               --msgbox "\nFailed!\n\nError: $result" 10 55
+    fi
+}
+
+vm_create_snapshot() {
+    local vm_name="$1"
+    local default_name="snapshot_$(date +%Y%m%d_%H%M%S)"
+    
+    local snap_name
+    snap_name=$(dialog --backtitle "${SCRIPT_NAME} v${SCRIPT_VERSION}" \
+                       --title "📸 Create Snapshot" \
+                       --inputbox "\nEnter snapshot name for VM: $vm_name" \
+                       10 55 "$default_name" 3>&1 1>&2 2>&3)
+    
+    [[ $? -ne 0 || -z "$snap_name" ]] && return 1
+    
+    dialog --backtitle "${SCRIPT_NAME} v${SCRIPT_VERSION}" \
+           --title "⏳ Creating Snapshot" \
+           --infobox "\nCreating snapshot: $snap_name..." 6 45
+    
+    local result
+    result=$(virsh snapshot-create-as "$vm_name" --name "$snap_name" 2>&1)
+    
+    if [[ $? -eq 0 ]]; then
+        log_action "SUCCESS" "Snapshot $snap_name created for VM $vm_name"
+        dialog --backtitle "${SCRIPT_NAME} v${SCRIPT_VERSION}" \
+               --title "✅ Snapshot Created" \
+               --msgbox "\nSnapshot created!\n\nVM: $vm_name\nSnapshot: $snap_name" 10 50
+    else
+        dialog --backtitle "${SCRIPT_NAME} v${SCRIPT_VERSION}" \
+               --title "❌ Snapshot Failed" \
+               --msgbox "\nFailed to create snapshot!\n\nError: $result" 10 55
+    fi
+}
+
+vm_single_operations_menu() {
+    local vm_name="$1"
+    
+    while true; do
+        local state=$(virsh domstate "$vm_name" 2>/dev/null)
+        local state_icon=$(get_status_icon "$state")
+        local autostart=$(virsh dominfo "$vm_name" 2>/dev/null | grep "Autostart" | awk '{print $2}')
+        
+        local menu_items=()
+        menu_items+=("1" "🔍 View Detailed Info")
+        
+        case "$state" in
+            running)
+                menu_items+=("2" "🔄 Graceful Reboot")
+                menu_items+=("3" "⏹️  Graceful Shutdown")
+                menu_items+=("4" "🔁 Hard Reset")
+                menu_items+=("5" "⏸️  Suspend/Pause")
+                ;;
+            paused)
+                menu_items+=("6" "▶️  Resume")
+                ;;
+            "shut off"|shutoff)
+                menu_items+=("7" "▶️  Start VM")
+                ;;
+            *)
+                menu_items+=("7" "▶️  Start VM")
+                ;;
+        esac
+        
+        menu_items+=("8" "📸 Create Snapshot")
+        menu_items+=("9" "🔄 Migrate This VM")
+        menu_items+=("0" "🔙 Back to VM List")
+        
+        local choice
+        choice=$(dialog --backtitle "${SCRIPT_NAME} v${SCRIPT_VERSION}" \
+                        --title "🖥️  VM: $vm_name" \
+                        --menu "\n  State: $state_icon $state | Autostart: $autostart\n" \
+                        $DIALOG_HEIGHT $DIALOG_WIDTH 12 \
+                        "${menu_items[@]}" 3>&1 1>&2 2>&3)
+        
+        [[ $? -ne 0 ]] && return
+        
+        case "$choice" in
+            1) show_vm_details "$vm_name" ;;
+            2) vm_power_operation "$vm_name" "reboot" "Reboot" "Gracefully reboot the VM?" ;;
+            3) vm_power_operation "$vm_name" "shutdown" "Shutdown" "Gracefully shutdown the VM?" ;;
+            4) vm_power_operation "$vm_name" "reset" "Hard Reset" "⚠️ Hard reset the VM?" ;;
+            5) vm_power_operation "$vm_name" "suspend" "Suspend" "Suspend the VM?" ;;
+            6) vm_power_operation "$vm_name" "resume" "Resume" "Resume the VM?" ;;
+            7) vm_power_operation "$vm_name" "start" "Start" "Start the VM?" ;;
+            8) vm_create_snapshot "$vm_name" ;;
+            9)
+                if [[ "$state" == "running" ]]; then
+                    local target_host
+                    target_host=$(select_target_host "$vm_name")
+                    if [[ -n "$target_host" ]]; then
+                        dialog --backtitle "${SCRIPT_NAME} v${SCRIPT_VERSION}" \
+                               --title "⚠️  Confirm Migration" \
+                               --yesno "\nMigrate $vm_name to $target_host?" 8 50
+                        [[ $? -eq 0 ]] && perform_live_migration "$vm_name" "$target_host"
+                    fi
+                else
+                    dialog --backtitle "${SCRIPT_NAME} v${SCRIPT_VERSION}" \
+                           --title "⚠️  Cannot Migrate" \
+                           --msgbox "\nVM must be running to migrate.\n\nCurrent state: $state" 10 50
+                fi
+                ;;
+            0|"") return ;;
+        esac
+    done
+}
+
+show_vm_operations_list() {
+    while true; do
+        local menu_items=()
+        local count=0
+        
+        while IFS='|' read -r name state id; do
+            if [[ -n "$name" ]]; then
+                ((count++))
+                local icon=$(get_status_icon "$state")
+                local mem=$(virsh dominfo "$name" 2>/dev/null | grep "Used memory" | awk '{print $3}')
+                local mem_h=$(numfmt --to=iec-i --suffix=B $((mem * 1024)) 2>/dev/null || echo "-")
+                menu_items+=("$name" "$icon $state | RAM: $mem_h")
+            fi
+        done < <(get_running_vms)
+        
+        if [[ $count -eq 0 ]]; then
+            dialog --backtitle "${SCRIPT_NAME} v${SCRIPT_VERSION}" \
+                   --title "📋 VM Operations" \
+                   --msgbox "\nNo VMs found on this host." 8 40
+            return
+        fi
+        
+        local selected
+        selected=$(dialog --backtitle "${SCRIPT_NAME} v${SCRIPT_VERSION}" \
+                          --title "📋 VM Operations ($count VMs)" \
+                          --menu "\nSelect a VM:\n" \
+                          $DIALOG_HEIGHT $DIALOG_WIDTH $((DIALOG_HEIGHT - 8)) \
+                          "${menu_items[@]}" 3>&1 1>&2 2>&3)
+        
+        [[ $? -ne 0 || -z "$selected" ]] && return
+        
+        vm_single_operations_menu "$selected"
+    done
+}
+
 live_migration_menu() {
     while true; do
         local choice
         choice=$(dialog --backtitle "${SCRIPT_NAME} v${SCRIPT_VERSION}" \
-                        --title "🚀 Live VM Migration" \
+                        --title "🚀 VM Operations" \
                         --menu "\nSelect an option:\n" \
                         $DIALOG_HEIGHT $DIALOG_WIDTH 6 \
-                        "1" "📋 View All VMs on This Host" \
+                        "1" "🖥️  VM Operations (View/Manage VMs)" \
                         "2" "🔄 Migrate a Running VM" \
                         "3" "📜 View Migration History" \
                         "4" "🔙 Return to Main Menu" \
@@ -627,7 +1028,7 @@ live_migration_menu() {
         
         case "$choice" in
             1)
-                show_vm_list
+                show_vm_operations_list
                 ;;
             2)
                 local vm_name
@@ -716,7 +1117,10 @@ tail_morpheus_logs() {
     echo ""
     
     if [[ -f "$LOG_FILE" ]]; then
+        # Trap CTRL+C to return to menu instead of exiting script
+        trap 'echo ""; echo -e "${YELLOW}Returning to menu...${RESET}"; sleep 1; return 0' INT
         tail -f "$LOG_FILE" 2>/dev/null
+        trap - INT  # Reset trap
     else
         echo -e "${RED}Log file not found: $LOG_FILE${RESET}"
         echo -e "${YELLOW}Press any key to return...${RESET}"
@@ -772,13 +1176,13 @@ show_cluster_status() {
             echo ""
             echo "📋 Cluster Properties:"
             echo "───────────────────────────────────────────────────────────────────────────────"
-            pcs property list 2>&1
+            pcs property config 2>&1
             echo ""
             echo "───────────────────────────────────────────────────────────────────────────────"
             echo ""
             echo "🔗 Resource Constraints:"
             echo "───────────────────────────────────────────────────────────────────────────────"
-            pcs constraint show --full 2>&1
+            pcs constraint config --full 2>&1
         else
             echo "⚠️  pcs command not found"
         fi
@@ -1175,8 +1579,20 @@ run_full_system_diagnostic() {
            --textbox "$temp_display" $DIALOG_HEIGHT $DIALOG_WIDTH
     
     dialog --backtitle "${SCRIPT_NAME} v${SCRIPT_VERSION}" \
+    # Try to copy to network share
+    local share_result=""
+    local share_dest
+    share_dest=$(copy_to_share "$diag_file" 2>/dev/null)
+    if [[ $? -eq 0 && -n "$share_dest" ]]; then
+        unmount_morpheus_share 2>/dev/null
+        share_result="\n  • \\\\10.0.1.15\\Morpheus\\$(hostname)/"
+    else
+        share_result="\n\n⚠️  Could not copy to network share."
+    fi
+    
+    dialog --backtitle "${SCRIPT_NAME} v${SCRIPT_VERSION}" \
            --title "💾 Report Saved" \
-           --msgbox "\n✅ Diagnostic report saved to:\n\n$diag_file\n\nYou can view this file anytime with:\nless $diag_file" 12 60
+           --msgbox "\n✅ Diagnostic report saved to:\n\n  • $diag_file$share_result\n\nYou can view this file anytime with:\nless $diag_file" 16 70
 }
 
 diagnostics_menu() {
@@ -1194,7 +1610,8 @@ diagnostics_menu() {
                         "6" "🔍 DNS Lookup (${DNS_TEST_DOMAIN})" \
                         "7" "🔧 Apply Netplan & Restart Morpheus" \
                         "8" "🔬 Full System Diagnostic" \
-                        "9" "📁 View Saved Diagnostics" \
+                        "9" "📦 Collect & Send Logs (HPE Support)" \
+                        "10" "📁 View Saved Diagnostics" \
                         "0" "🔙 Return to Main Menu" \
                         3>&1 1>&2 2>&3)
         
@@ -1206,8 +1623,7 @@ diagnostics_menu() {
                 tail_morpheus_logs
                 ;;
             3)
-                show_morpheus_
-status
+                show_morpheus_status
                 ;;
             4)
                 show_cluster_status
@@ -1225,6 +1641,9 @@ status
                 run_full_system_diagnostic
                 ;;
             9)
+                collect_and_send_logs
+                ;;
+            10)
                 view_saved_diagnostics
                 ;;
             0|"")
@@ -1378,7 +1797,7 @@ show_cluster_dashboard() {
         echo "│ ⚙️  SERVICE HEALTH                                                              │"
         echo "└─────────────────────────────────────────────────────────────────────────────────┘"
         echo ""
-        for svc in libvirtd corosync pacemaker pcsd morpheus-node-runsvdir multipathd; do
+        for svc in libvirtd corosync pacemaker pcsd morpheus-node-runsvdir multipathd ssh; do
             local status=$(systemctl is-active "$svc" 2>/dev/null || echo "not-found")
             local icon=$(get_status_icon "$status")
             printf "  %s %-30s %s\n" "$icon" "$svc" "$status"
@@ -1558,7 +1977,7 @@ show_cluster_properties() {
         
         echo "🔧 Cluster Properties:"
         echo "───────────────────────────────────────────────────────────────────────────────"
-        pcs property list 2>&1
+        pcs property config 2>&1
         echo ""
         
         echo "───────────────────────────────────────────────────────────────────────────────"
@@ -2082,7 +2501,7 @@ show_system_info() {
         echo "⚙️  SERVICES"
         echo "━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━"
         echo ""
-        for svc in libvirtd corosync pacemaker pcsd multipathd sshd; do
+        for svc in libvirtd corosync pacemaker pcsd multipathd ssh; do
             local status=$(systemctl is-active "$svc" 2>/dev/null || echo "not-found")
             local icon=$(get_status_icon "$status")
             printf "  %s %-25s %s\n" "$icon" "$svc" "$status"
@@ -2216,7 +2635,7 @@ main_menu() {
                         --cancel-label "Exit" \
                         --menu "\n  Welcome to the Morpheus HVM Management Console\n  Select an option below:\n" \
                         $DIALOG_HEIGHT $DIALOG_WIDTH 12 \
-                        "1" "🚀 Live VM Migration" \
+                        "1" "🚀 VM Operations" \
                         "2" "🔧 Diagnostics & Troubleshooting" \
                         "3" "🔗 Cluster Management" \
                         "4" "💾 Storage Management" \
@@ -2286,33 +2705,19 @@ confirm_exit() {
 #===============================================================================
 
 show_splash() {
-    local splash_text="
-    ╔═══════════════════════════════════════════════════════════════════╗
-    ║                                                                   ║
-    ║   ███╗   ███╗ ██████╗ ██████╗ ██████╗ ██╗  ██╗███████╗██╗   ██╗  ║
-    ║   ████╗ ████║██╔═══██╗██╔══██╗██╔══██╗██║  ██║██╔════╝██║   ██║  ║
-    ║   ██╔████╔██║██║   ██║██████╔╝██████╔╝███████║█████╗  ██║   ██║  ║
-    ║   ██║╚██╔╝██║██║   ██║██╔══██╗██╔═══╝ ██╔══██║██╔══╝  ██║   ██║  ║
-    ║   ██║ ╚═╝ ██║╚██████╔╝██║  ██║██║     ██║  ██║███████╗╚██████╔╝  ║
-    ║   ╚═╝     ╚═╝ ╚═════╝ ╚═╝  ╚═╝╚═╝     ╚═╝  ╚═╝╚══════╝ ╚═════╝   ║
-    ║                                                                   ║
-    ║              ██╗  ██╗██╗   ██╗███╗   ███╗                         ║
-    ║              ██║  ██║██║   ██║████╗ ████║                         ║
-    ║              ███████║██║   ██║██╔████╔██║                         ║
-    ║              ██╔══██║╚██╗ ██╔╝██║╚██╔╝██║                         ║
-    ║              ██║  ██║ ╚████╔╝ ██║ ╚═╝ ██║                         ║
-    ║              ╚═╝  ╚═╝  ╚═══╝  ╚═╝     ╚═╝                         ║
-    ║                                                                   ║
-    ║           CLUSTER MANAGER v${SCRIPT_VERSION}                              ║
-    ║                                                                   ║
-    ║              Initializing management console...                   ║
-    ║                                                                   ║
-    ╚═══════════════════════════════════════════════════════════════════╝
-"
-    
-    dialog --backtitle "${SCRIPT_NAME}" \
+    dialog --backtitle "Morpheus HVM Manager" \
            --title "" \
-           --infobox "$splash_text" 24 75
+           --infobox "\n\n\n\
+\n\
+                M O R P H E U S\n\
+\n\
+                    H V M\n\
+\n\
+            ________________________\n\
+\n\
+            CLUSTER MANAGER v${SCRIPT_VERSION}\n\
+\n\
+       Initializing management console...\n" 18 48
     
     sleep 2
 }
